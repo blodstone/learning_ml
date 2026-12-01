@@ -16,17 +16,18 @@ model = TransformersModel(
 )
 
 # %%
-clean_prompt = 'Paris is in the country of'
-corrupted_prompt = 'Berlin is in the country of'
+clean_prompt = 'The table collapsed on'
+corrupted_prompt = 'The girl collapsed on'
 
-correct_ans_idx = model.tokenizer('France')['input_ids'][1]
-incorrect_ans_idx = model.tokenizer('Germany')['input_ids'][1]
+correct_ans_idx = model.tokenizer('itself')['input_ids'][1]
+incorrect_ans_idx = model.tokenizer('herself')['input_ids'][1]
 # %%
 with model.generate(corrupted_prompt, max_new_tokens=1, temperature=1e-5) as tracer:
     ids = tracer.result.save()
 print(model.tokenizer.decode(ids))
 # %%
 print(correct_ans_idx)
+print(incorrect_ans_idx)
 print(model.tokenizer('France')['input_ids'])
 # %%
 N_LAYERS = len(model.model.layers)
@@ -82,9 +83,20 @@ with model.trace() as tracer:
                 ie = logits_diff_patched.cpu() - logits_diff_corrupt.cpu()
                 _indirect_effects.append(ie.detach().float().item())
         indirect_effects.append(_indirect_effects)
+tokens = [
+    f'{i}: {repr(model.tokenizer.decode(t))}'
+    for i, t in enumerate(corrupt_input_ids[0])
+]
+
 fig = px.imshow(
     indirect_effects,
+    x=tokens,
+    y=list(range(N_LAYERS)),
+    origin='lower',  # Places layer 0 at the bottom instead of the top
+    labels=dict(x='Token', y='Layer', color='Indirect Effect'),
+    aspect='auto',
 )
+
 fig.write_html(path / 'plotly/indirect_effects_gemma.html')
 # %%
 # Let's see how the prediction change when we patch the activation of a specific token in a specific layer
@@ -127,8 +139,15 @@ with model.trace(corrupted_prompt):
             for token_idx in range(len(corrupt_input_ids[0])):
                 _indirect_effects_attr.append(ie[:, token_idx].float().item())
             indirect_effects_attr.append(_indirect_effects_attr)
+
 fig = px.imshow(
     indirect_effects_attr[::-1],
+    x=tokens,
+    y=list(range(N_LAYERS)),
+    origin='lower',  # Places layer 0 at the bottom instead of the top
+    labels=dict(x='Token', y='Layer', color='Indirect Effect'),
+    aspect='auto',
 )
+
 fig.write_html(path / 'plotly/indirect_effects_attr_gemma.html')
 # %%

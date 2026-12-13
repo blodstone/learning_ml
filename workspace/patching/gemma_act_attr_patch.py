@@ -1,6 +1,8 @@
 # %%
 import plotly.express as px
 import torch
+import copy
+import nnsight
 import tqdm
 from nnsight import TransformersModel
 import rootutils
@@ -16,11 +18,12 @@ model = TransformersModel(
 )
 
 # %%
-clean_prompt = 'The table collapsed on'
-corrupted_prompt = 'The girl collapsed on'
+clean_prompt = 'Paris is in the country of'
+corrupted_prompt = 'Berlin is in the country of'
 
-correct_ans_idx = model.tokenizer('itself')['input_ids'][1]
-incorrect_ans_idx = model.tokenizer('herself')['input_ids'][1]
+correct_ans_idx = model.tokenizer(' France')['input_ids'][1]
+incorrect_ans_idx = model.tokenizer(' Germany')['input_ids'][1]
+
 # %%
 with model.generate(corrupted_prompt, max_new_tokens=1, temperature=1e-5) as tracer:
     ids = tracer.result.save()
@@ -29,18 +32,22 @@ print(model.tokenizer.decode(ids))
 print(correct_ans_idx)
 print(incorrect_ans_idx)
 print(model.tokenizer('France')['input_ids'])
+print(model.tokenizer('Germany')['input_ids'])
 # %%
 N_LAYERS = len(model.model.layers)
 h_layers_clean = []
 h_layers_corrupt = []
+output_logit_corrupt = None
+output_logit_clean = None
 # Get Total Effect
 # Corrupted prompt should have lower logit for the correct answer than the clean prompt
 # The logit_diff corrupt should be lower than the logit_diff clean
 with model.trace() as tracer:
     with tracer.invoke(corrupted_prompt):
         for i in range(N_LAYERS):
-            h_layers_corrupt.append(model.model.layers[i].output.save())
+            h_layers_corrupt.append(model.model.layers[i].output.detach().save())
         logits_corrupt = model.lm_head.output.save()
+        output_logit_corrupt = logits_corrupt.clone().detach().save()
         logits_diff_corrupt = (
             logits_corrupt[0][-1, correct_ans_idx]
             - logits_corrupt[0][-1, incorrect_ans_idx]
@@ -48,8 +55,9 @@ with model.trace() as tracer:
         logits_diff_corrupt.save()
     with tracer.invoke(clean_prompt):
         for i in range(N_LAYERS):
-            h_layers_clean.append(model.model.layers[i].output.save())
+            h_layers_clean.append(model.model.layers[i].output.detach().save())
         logits_clean = model.lm_head.output.save()
+        output_logit_clean = logits_clean.clone().detach().save()
         logits_diff_clean = (
             logits_clean[0][-1, correct_ans_idx]
             - logits_clean[0][-1, incorrect_ans_idx]
@@ -79,6 +87,7 @@ with model.trace() as tracer:
                     logits_patched[0][-1, correct_ans_idx]
                     - logits_patched[0][-1, incorrect_ans_idx]
                 )
+
                 # Since patching a clean activation is a positive treatment effect, the indirect effect is positive
                 ie = logits_diff_patched.cpu() - logits_diff_corrupt.cpu()
                 _indirect_effects.append(ie.detach().float().item())
@@ -151,3 +160,102 @@ fig = px.imshow(
 
 fig.write_html(path / 'plotly/indirect_effects_attr_gemma.html')
 # %%
+# Attribution patching - integrated gradients
+
+indirect_effects_attr = []
+M_IG = 5
+all_component_grads = [[] for i in range(N_LAYERS)]
+for k in range(M_IG + 1):
+    with model.trace(corrupted_prompt):
+        all_interpolated_layers = []
+        for i in range(N_LAYERS):
+            if i == 0:
+                model.model.layers[i].output[:] = h_layers_corrupt[i] + k / M_IG * (
+                    h_layers_clean[i] - h_layers_corrupt[i]
+                )
+            all_interpolated_layers.append(model.model.layers[i].output)
+        logits_corrupted = model.lm_head.output.save()
+        logits_diff_corrupted = metric(
+            logits_corrupted, correct_ans_idx, incorrect_ans_idx
+        )
+        with logits_diff_corrupted.backward():
+            for j in reversed(range(N_LAYERS)):
+                component_grad = all_interpolated_layers[j].grad.save()
+                all_component_grads[j].append(component_grad)
+
+for i in range(N_LAYERS):
+    component_grad = torch.mean(torch.stack(all_component_grads[i]), dim=0)
+    activation_diff = h_layers_clean[i] - h_layers_corrupt[i]
+    # [1, T, D] @ [1, T, D] -> [1, T, 1]
+    ie = torch.einsum('ijk, ijk->ij', component_grad.cpu(), activation_diff.cpu())
+    _indirect_effects_attr = []
+    for token_idx in range(len(corrupt_input_ids[0])):
+        _indirect_effects_attr.append(ie[:, token_idx].float().item())
+    indirect_effects_attr.append(_indirect_effects_attr)
+
+fig = px.imshow(
+    indirect_effects_attr,
+    x=tokens,
+    y=list(range(N_LAYERS)),
+    origin='lower',  # Places layer 0 at the bottom instead of the top
+    labels=dict(x='Token', y='Layer', color='Indirect Effect'),
+    aspect='auto',
+)
+
+fig.write_html(path / 'plotly/indirect_effects_attr_IG_gemma.html')
+
+# %%
+# Attribution patching - gradpath
+indirect_effects_attr = []
+M_IG = 5
+all_component_grads = [[] for i in range(N_LAYERS)]
+embedding_comp = {i: None for i in range(M_IG + 1)}
+embedding_comp[0] = h_layers_clean[0].detach().clone().requires_grad_(True)
+for k in range(M_IG):
+    curr_embedding = embedding_comp[k].clone().detach().requires_grad_(True)
+    with model.trace(corrupted_prompt):
+        model.model.layers[0].output[:] = curr_embedding
+        distance = torch.sum(
+            (model.lm_head.output - output_logit_corrupt.detach()) ** 2
+        )
+        with distance.backward():
+            embedding_grad = curr_embedding.grad.save()
+    grad_norm = torch.linalg.vector_norm(embedding_grad, ord=2) + 1e-8
+    embedding_comp[k + 1] = (curr_embedding - (embedding_grad / grad_norm)).detach()
+for k in range(1, M_IG + 1):
+    with model.trace(corrupted_prompt):
+        all_interpolated_layers = []
+        for i in range(N_LAYERS):
+            if i == 0:
+                model.model.layers[i].output[:] = embedding_comp[k]
+            all_interpolated_layers.append(model.model.layers[i].output)
+        logits_corrupted = model.lm_head.output.save()
+        logits_diff_corrupted = metric(
+            logits_corrupted, correct_ans_idx, incorrect_ans_idx
+        )
+        with logits_diff_corrupted.backward():
+            for j in reversed(range(N_LAYERS)):
+                component_grad = all_interpolated_layers[j].grad.save()
+                all_component_grads[j].append(component_grad)
+
+
+for i in range(N_LAYERS):
+    component_grad = torch.mean(torch.stack(all_component_grads[i]), dim=0)
+    activation_diff = h_layers_clean[i] - h_layers_corrupt[i]
+    # [1, T, D] @ [1, T, D] -> [1, T, 1]
+    ie = torch.einsum('ijk, ijk->ij', component_grad.cpu(), activation_diff.cpu())
+    _indirect_effects_attr = []
+    for token_idx in range(len(corrupt_input_ids[0])):
+        _indirect_effects_attr.append(ie[:, token_idx].float().item())
+    indirect_effects_attr.append(_indirect_effects_attr)
+
+fig = px.imshow(
+    indirect_effects_attr,
+    x=tokens,
+    y=list(range(N_LAYERS)),
+    origin='lower',  # Places layer 0 at the bottom instead of the top
+    labels=dict(x='Token', y='Layer', color='Indirect Effect'),
+    aspect='auto',
+)
+
+fig.write_html(path / 'plotly/indirect_effects_attr_GP_gemma.html')

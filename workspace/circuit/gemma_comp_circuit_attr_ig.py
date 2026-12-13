@@ -2,7 +2,8 @@
 import networkx as nx
 import nnsight
 import rootutils
-import utils
+from workspace.circuit import utils
+import torch
 from nnsight import TransformersModel
 
 path = rootutils.find_root(search_from='.', indicator='pyproject.toml')
@@ -16,14 +17,14 @@ model = TransformersModel(
 )
 
 # %%
-K = 4000
-clean_prompt = 'Paris is the capital of'
+K = 6000
+clean_prompt = 'Many girls insulted'
 
-corrupted_prompt = 'Berlin is the capital of'
+corrupted_prompt = 'One girl insulted'
 
 
-correct_ans_idx = model.tokenizer(' France')['input_ids'][1]
-incorrect_ans_idx = model.tokenizer(' Germany')['input_ids'][1]
+correct_ans_idx = model.tokenizer(' themselves')['input_ids'][1]
+incorrect_ans_idx = model.tokenizer(' herself')['input_ids'][1]
 # %%
 with model.generate(corrupted_prompt, max_new_tokens=1, temperature=1e-5) as tracer:
     ids = tracer.result.save()
@@ -125,46 +126,75 @@ def metric(logits, correct_ans_idx, incorrect_ans_idx):
     return logits[0][-1, correct_ans_idx] - logits[0][-1, incorrect_ans_idx]
 
 
+M_IG = 10
+
+# Prepare full-sequence clean and corrupted input embeddings [1, T, D]
+# (Matches what was saved into raw['input'] in populate_nodes_and_edges)
 with model.trace(corrupted_prompt):
-    edge_scores = nnsight.save({})
-    nodes = {}
-    for i in range(N_LAYERS):
-        for node_type in ['a', 'm']:
-            node = f'{node_type}{i}'
-            if node_type == 'a':
-                nodes[node] = model.model.layers[i].input_layernorm.output.save()
-            else:
-                nodes[node] = model.model.layers[
-                    i
-                ].pre_feedforward_layernorm.output.save()
-    nodes['output'] = model.lm_head.input.save()
-    logits_corrupt = model.lm_head.output
-    logits_diff_corrupt = metric(logits_corrupt, correct_ans_idx, incorrect_ans_idx)
-    with logits_diff_corrupt.backward():
-        v = 'output'
-        component_grad = nodes['output'].grad[:, -1, :].detach().cpu()
-        for node in G.predecessors(v):
-            activation_diff = G.nodes[node]['act_clean'] - G.nodes[node]['act_corrupt']
-            edge_scores[(node, v)] = (activation_diff * component_grad).sum()
-        for j in reversed(range(N_LAYERS)):
-            for node_type in ['m', 'a']:
-                full_grad = nodes[f'{node_type}{j}'].grad.detach().cpu()
-                for pos in range(N_TOKENS_CORRUPT):
-                    v = f'{node_type}{j}_{pos}'
-                    component_grad = full_grad[:, pos, :]
-                    for node in G.predecessors(v):
-                        activation_diff = (
-                            G.nodes[node]['act_clean'] - G.nodes[node]['act_corrupt']
-                        )
-                        edge_scores[(node, v)] = (
-                            activation_diff * component_grad
-                        ).sum()
+    embed_corrupt = model.model.layers[0].input_layernorm.input.detach().save()
+with model.trace(clean_prompt):
+    embed_clean = model.model.layers[0].input_layernorm.input.detach().save()
 
-for key, item in edge_scores.items():
-    node, v = key
-    G.edges[node, v]['score'] = item.item()
+# Store gradients across IG steps for every target node group
+all_node_grads = {
+    f'{node_type}{i}': [] for i in range(N_LAYERS) for node_type in ['a', 'm']
+}
+all_node_grads['output'] = []
 
+for k in range(M_IG + 1):
+    alpha = k / M_IG
+    with model.trace(corrupted_prompt):
+        # 1. Interpolate the initial residual stream from corrupt -> clean
+        interp_embed = (
+            (embed_corrupt + alpha * (embed_clean - embed_corrupt))
+            .detach()
+            .requires_grad_(True)
+        )
+        model.model.layers[0].input_layernorm.input[:] = interp_embed
 
+        # 2. Save target node input proxies for backward pass
+        nodes = {}
+        for i in range(N_LAYERS):
+            nodes[f'a{i}'] = model.model.layers[i].input_layernorm.output.save()
+            nodes[f'm{i}'] = model.model.layers[
+                i
+            ].pre_feedforward_layernorm.output.save()
+        nodes['output'] = model.lm_head.input.save()
+
+        # 3. Forward metric & backward gradients at step k
+        logits_corrupt = model.lm_head.output
+        logits_diff_corrupt = metric(logits_corrupt, correct_ans_idx, incorrect_ans_idx)
+
+        step_grads = nnsight.save({})
+        with logits_diff_corrupt.backward():
+            step_grads['output'] = nodes['output'].grad.detach().cpu()
+            for j in reversed(range(N_LAYERS)):
+                for node_type in ['m', 'a']:
+                    key = f'{node_type}{j}'
+                    step_grads[key] = nodes[key].grad.detach().cpu()
+
+    for key, grad_tensor in step_grads.items():
+        all_node_grads[key].append(grad_tensor)
+
+# 4. Average gradients over all IG steps: mean_grads[key] has shape [1, T, D]
+mean_grads = {
+    key: torch.mean(torch.stack(grad_list, dim=0), dim=0)
+    for key, grad_list in all_node_grads.items()
+}
+
+# 5. Compute EAP-IG edge scores: (act_clean - act_corrupt) · mean_grad
+for u, v in G.edges():
+    activation_diff = G.nodes[u]['act_clean'] - G.nodes[u]['act_corrupt']  # [1, D]
+
+    if v == 'output':
+        component_grad = mean_grads['output'][:, -1, :]  # [1, D]
+    else:
+        # Parse node name e.g. 'a3_2' -> node_key='a3', pos=2
+        node_key, pos_str = v.split('_')
+        pos = int(pos_str)
+        component_grad = mean_grads[node_key][:, pos, :]  # [1, D]
+
+    G.edges[u, v]['score'] = (activation_diff * component_grad).sum().item()
 # %%
 
 H = utils.top_k_exact_connected(G, K=K)
@@ -179,6 +209,7 @@ scores = utils.evaluate_circuit_faithfulness(
     incorrect_ans_idx,
 )
 print(f'The faithfulness scores is: {scores}')
+print(f'Total number of edges in the original graph: {len(G.edges)}')
 # %%
 utils.draw_circuit(
     G,
@@ -189,7 +220,7 @@ utils.draw_circuit(
 # %%
 utils.draw_circuit(
     H,
-    path / 'plotly/circuit_gemma.html',
+    path / 'plotly/circuit_gemma_IG.html',
     corrupt_input_ids=corrupt_input_ids,
     model=model,
 )
